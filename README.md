@@ -1,108 +1,77 @@
-# Getting Started app for Discord
+# Headturners Discord Bot
 
-This project contains a basic rock-paper-scissors-style Discord app written in JavaScript, built for the [getting started guide](https://discord.com/developers/docs/getting-started).
+A Discord bot (`ht_discord_bot.py`, built with `discord.py`) that combines a few small utilities into one app:
 
-![Demo of app](https://github.com/discord/discord-example-app/raw/main/assets/getting-started-demo.gif?raw=true)
+- Daily good-morning message with a random joke, posted to a configured channel
+- `/joke`, `/unhinged`, `/info`, `/hello`, `/morning`, `/test` — assorted slash commands
+- `/calendar-invite` — creates a Google Calendar event with attendees (via a service account + Domain-Wide Delegation), and optionally a matching Discord server scheduled event
+- `/remind-sms` — schedules a one-time or recurring text reminder, delivered for free via the recipient carrier's email-to-SMS gateway (no SMS provider needed)
+- `/list-reminders` / `/cancel-reminder` — view and cancel pending reminders
+
+Reminders are persisted in a SQLite database (`storage.py`) so they survive container restarts.
 
 ## Project structure
-Below is a basic overview of the project structure:
 
 ```
-├── examples    -> short, feature-specific sample apps
-│   ├── app.js  -> finished app.js code
-│   ├── button.js
-│   ├── command.js
-│   ├── modal.js
-│   ├── selectMenu.js
-├── .env.sample -> sample .env file
-├── app.js      -> main entrypoint for app
-├── commands.js -> slash command payloads + helpers
-├── game.js     -> logic specific to RPS
-├── utils.js    -> utility functions and enums
-├── package.json
-├── README.md
-└── .gitignore
+ht_discord_bot.py      -> main entrypoint: commands, scheduled tasks, event handlers
+storage.py              -> SQLite helpers for SMS reminders
+calendar_service.py     -> Google Calendar API wrapper (service account + delegation)
+sms_reminders.py        -> carrier email-to-SMS gateway sending + validation
+Dockerfile              -> container build
+docker-compose.yml      -> local run config (env file, volumes, DNS)
+requirements.txt        -> Python dependencies
 ```
 
-## Running app locally
+## Running it
 
-Before you start, you'll need to install [NodeJS](https://nodejs.org/en/download/) and [create a Discord app](https://discord.com/developers/applications) with the proper permissions:
-- `applications.commands`
-- `bot` (with Send Messages enabled)
+### 1. Configure environment variables
 
-
-Configuring the app is covered in detail in the [getting started guide](https://discord.com/developers/docs/getting-started).
-
-### Setup project
-
-First clone the project:
-```
-git clone https://github.com/discord/discord-example-app.git
-```
-
-Then navigate to its directory and install dependencies:
-```
-cd discord-example-app
-npm install
-```
-### Get app credentials
-
-Fetch the credentials from your app's settings and add them to a `.env` file (see `.env.sample` for an example). You'll need your app ID (`APP_ID`), bot token (`DISCORD_TOKEN`), and public key (`PUBLIC_KEY`).
-
-Fetching credentials is covered in detail in the [getting started guide](https://discord.com/developers/docs/getting-started).
-
-> 🔑 Environment variables can be added to the `.env` file in Glitch or when developing locally, and in the Secrets tab in Replit (the lock icon on the left).
-
-### Install slash commands
-
-The commands for the example app are set up in `commands.js`. All of the commands in the `ALL_COMMANDS` array at the bottom of `commands.js` will be installed when you run the `register` command configured in `package.json`:
+Copy the variables below into a `.env` file in the project root (never commit this file):
 
 ```
-npm run register
+APP_ID=
+PUBLIC_KEY=
+DISCORD_TOKEN=
+CHANNEL_ID=
+MORNING_HOUR=8
+MORNING_MINUTE=0
+
+DB_PATH=data/bot_data.db
+
+GOOGLE_SERVICE_ACCOUNT_FILE=service-account.json
+GOOGLE_CALENDAR_ID=primary
+CALENDAR_TIMEZONE=America/New_York
+GOOGLE_IMPERSONATE_USER=
+
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=
+SMTP_PASSWORD=
 ```
 
-### Run the app
+- **Discord app**: create one at [discord.com/developers/applications](https://discord.com/developers/applications). Get `APP_ID`, `PUBLIC_KEY`, and `DISCORD_TOKEN` from the Bot tab. Enable the **Message Content** privileged intent. Invite the bot with `bot` + `applications.commands` scopes and at least: Send Messages, View Channels, Embed Links, Read Message History, Manage Events (for Discord scheduled events).
+- **Google Calendar**: create a service account in Google Cloud Console, enable the Calendar API, download its JSON key as `service-account.json` in the project root. For attendee invites, set up Domain-Wide Delegation for the service account's Client ID (scope `https://www.googleapis.com/auth/calendar`) in the Workspace admin console, and set `GOOGLE_IMPERSONATE_USER` to a real Workspace account (not an alias).
+- **SMS reminders**: `SMTP_USERNAME` must be a real mailbox (not an alias) you can generate a Gmail App Password for (requires 2-Step Verification). No SMS provider account needed — delivery goes through the recipient's carrier email-to-SMS gateway.
 
-After your credentials are added, go ahead and run the app:
+### 2. Run with Docker (recommended)
 
-```
-node app.js
-```
-
-> ⚙️ A package [like `nodemon`](https://github.com/remy/nodemon), which watches for local changes and restarts your app, may be helpful while locally developing.
-
-If you aren't following the [getting started guide](https://discord.com/developers/docs/getting-started), you can move the contents of `examples/app.js` (the finished `app.js` file) to the top-level `app.js`.
-
-### Set up interactivity
-
-The project needs a public endpoint where Discord can send requests. To develop and test locally, you can use something like [`ngrok`](https://ngrok.com/) to tunnel HTTP traffic.
-
-Install ngrok if you haven't already, then start listening on port `3000`:
-
-```
-ngrok http 3000
+```bash
+docker compose up -d --build
+docker compose logs -f
 ```
 
-You should see your connection open:
+The compose file mounts `service-account.json` and a persistent volume for the SQLite database automatically.
 
-```
-Tunnel Status                 online
-Version                       2.0/2.0
-Web Interface                 http://127.0.0.1:4040
-Forwarding                    https://1234-someurl.ngrok.io -> localhost:3000
+### 3. Or run locally with Python
 
-Connections                  ttl     opn     rt1     rt5     p50     p90
-                              0       0       0.00    0.00    0.00    0.00
+```bash
+pip install -r requirements.txt
+python ht_discord_bot.py
 ```
 
-Copy the forwarding address that starts with `https`, in this case `https://1234-someurl.ngrok.io`, then go to your [app's settings](https://discord.com/developers/applications).
+## Troubleshooting
 
-On the **General Information** tab, there will be an **Interactions Endpoint URL**. Paste your ngrok address there, and append `/interactions` to it (`https://1234-someurl.ngrok.io/interactions` in the example).
-
-Click **Save Changes**, and your app should be ready to run 🚀
-
-## Other resources
-- Read **[the documentation](https://discord.com/developers/docs/intro)** for in-depth information about API features.
-- Browse the `examples/` folder in this project for smaller, feature-specific code examples
-- Join the **[Discord Developers server](https://discord.gg/discord-developers)** to ask questions about the API, attend events hosted by the Discord API team, and interact with other devs.
-- Check out **[community resources](https://discord.com/developers/docs/topics/community-resources#community-resources)** for language-specific tools maintained by community members.
+- **"Invalid bot token"**: regenerate the token in the Discord Developer Portal and update `.env`.
+- **Calendar invite fails with "forbiddenForServiceAccounts"**: Domain-Wide Delegation isn't set up yet — the event still gets created, just without attendee invites, until `GOOGLE_IMPERSONATE_USER` + delegation is configured.
+- **Discord scheduled event not created**: the bot needs the "Manage Events" permission in that server. Permission changes can take a few minutes to propagate on Discord's side after editing a role.
+- **SMS reminder doesn't arrive**: confirm the carrier gateway domain in `sms_reminders.py` is current, and that `SMTP_USERNAME`/`SMTP_PASSWORD` are a valid app password for a real (non-alias) mailbox.

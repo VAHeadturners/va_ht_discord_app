@@ -6,11 +6,17 @@ import requests
 import random
 import os
 from dotenv import load_dotenv
-from datetime import time, datetime
+from datetime import time, datetime, timedelta
 import logging
+
+import storage
+import calendar_service
+import sms_reminders
 
 # Load environment variables from .env file
 load_dotenv()
+
+storage.init_db()
 
 # Bot setup with necessary intents
 intents = discord.Intents.default()
@@ -94,6 +100,28 @@ async def morning_message():
         print(f"Morning message sent to {channel.name}")
     except Exception as e:
         print(f"Error sending morning message: {e}")
+
+# Poll for due SMS reminders every minute and send them via the carrier's email-to-SMS gateway
+@tasks.loop(minutes=1)
+async def check_sms_reminders():
+    """Poll SQLite every minute for due, unsent reminders and send them."""
+    now_iso = datetime.now().isoformat(timespec='seconds')
+    due = storage.get_due_reminders(now_iso)
+    for row in due:
+        try:
+            sms_reminders.send_sms(row['phone'], row['message'], row['carrier'])
+        except Exception as e:
+            print(f"Failed to send SMS reminder {row['id']}: {e}")
+            continue
+        if row['recurrence'] in sms_reminders.RECURRENCE_INTERVALS:
+            storage.reschedule_reminder(row['id'], sms_reminders.next_occurrence(row['send_at'], row['recurrence']))
+        else:
+            storage.mark_reminder_sent(row['id'])
+
+@check_sms_reminders.before_loop
+async def before_check_sms_reminders():
+    """Ensure bot is ready before starting the scheduled task"""
+    await bot.wait_until_ready()
 
 def get_random_joke():
     """Fetch a random joke from the Official Joke API"""
@@ -191,6 +219,197 @@ async def unhinged_command(interaction: discord.Interaction):
 async def hello(interaction: discord.Interaction):
     await interaction.response.send_message("Hello, @everyone!")
 
+# Create a Google Calendar event with attendees
+@bot.tree.command(
+    name="calendar-invite",
+    description="Create a Google Calendar event. start format: YYYY-MM-DDTHH:MM:SS (local time)"
+)
+@app_commands.describe(
+    title="Event title",
+    attendees="Comma-separated attendee emails",
+    start="Start datetime, e.g. 2026-06-25T14:00:00",
+    duration_minutes="Event length in minutes",
+    description="Optional description to include in the invite email",
+    location="Optional location, shown on both the calendar invite and the Discord event"
+)
+async def calendar_invite_command(
+    interaction: discord.Interaction,
+    title: str,
+    attendees: str,
+    start: str,
+    duration_minutes: int,
+    description: str = "",
+    location: str = ""
+):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        emails = calendar_service.parse_emails(attendees)
+        start_dt = calendar_service.parse_start_datetime(start)
+    except ValueError as e:
+        await interaction.followup.send(f"Invalid input: {e}", ephemeral=True)
+        return
+    try:
+        event, attendees_invited = calendar_service.create_event(title, emails, start_dt, duration_minutes, description, location)
+    except Exception as e:
+        print(f"Calendar API error: {e}")
+        await interaction.followup.send("Failed to create calendar event. Please check the details and try again.", ephemeral=True)
+        return
+    response_lines = []
+    if attendees_invited:
+        response_lines.append(f"Event created: {event.get('htmlLink')}")
+    else:
+        response_lines.append(
+            f"Event created, but attendees were NOT invited (service account needs Domain-Wide Delegation): {event.get('htmlLink')}"
+        )
+
+    if interaction.guild is not None:
+        try:
+            start_tz = calendar_service.localize(start_dt)
+            end_tz = calendar_service.localize(start_dt + timedelta(minutes=duration_minutes))
+            await interaction.guild.create_scheduled_event(
+                name=title,
+                description=description or title,
+                start_time=start_tz,
+                end_time=end_tz,
+                entity_type=discord.EntityType.external,
+                location=(location or event.get('htmlLink') or 'See Google Calendar')[:100],
+                privacy_level=discord.PrivacyLevel.guild_only,
+            )
+            response_lines.append("Discord server event created too — members can RSVP in Discord.")
+        except discord.Forbidden as e:
+            bot_member = interaction.guild.me
+            print(f"Discord scheduled event Forbidden: {e}. Bot permissions in guild: {bot_member.guild_permissions}")
+            response_lines.append('(Couldn\'t create a Discord server event — bot needs the "Manage Events" permission.)')
+        except Exception as e:
+            print(f"Discord scheduled event error: {e}")
+            response_lines.append("(Couldn't create a Discord server event.)")
+
+    await interaction.followup.send("\n".join(response_lines))
+
+# Schedule an SMS reminder to be sent at a future time
+CARRIER_CHOICES = [
+    app_commands.Choice(name="AT&T", value="att"),
+    app_commands.Choice(name="T-Mobile", value="tmobile"),
+    app_commands.Choice(name="Verizon", value="verizon"),
+    app_commands.Choice(name="Sprint", value="sprint"),
+    app_commands.Choice(name="Boost Mobile", value="boost"),
+    app_commands.Choice(name="Cricket", value="cricket"),
+    app_commands.Choice(name="US Cellular", value="uscellular"),
+    app_commands.Choice(name="Metro by T-Mobile", value="metro"),
+    app_commands.Choice(name="Google Fi", value="googlefi"),
+]
+
+
+@bot.tree.command(
+    name="remind-sms",
+    description="Schedule an SMS reminder. send_at format: YYYY-MM-DDTHH:MM:SS (local server time)"
+)
+@app_commands.describe(
+    message="Message text to send",
+    send_at="When to send, e.g. 2026-06-25T09:00:00",
+    phone="Recipient phone number, 10 digits, e.g. 5551234567",
+    carrier="Recipient's mobile carrier",
+    recurrence="Repeat this reminder (optional, defaults to one-time)",
+    phone2="Additional recipient phone number (optional)",
+    carrier2="Additional recipient's carrier (optional)",
+    phone3="Additional recipient phone number (optional)",
+    carrier3="Additional recipient's carrier (optional)",
+    phone4="Additional recipient phone number (optional)",
+    carrier4="Additional recipient's carrier (optional)",
+    phone5="Additional recipient phone number (optional)",
+    carrier5="Additional recipient's carrier (optional)",
+)
+@app_commands.choices(
+    carrier=CARRIER_CHOICES,
+    carrier2=CARRIER_CHOICES,
+    carrier3=CARRIER_CHOICES,
+    carrier4=CARRIER_CHOICES,
+    carrier5=CARRIER_CHOICES,
+    recurrence=[
+        app_commands.Choice(name="One-time", value="none"),
+        app_commands.Choice(name="Daily", value="daily"),
+        app_commands.Choice(name="Weekly", value="weekly"),
+    ],
+)
+async def remind_sms_command(
+    interaction: discord.Interaction,
+    message: str,
+    send_at: str,
+    phone: str,
+    carrier: app_commands.Choice[str],
+    recurrence: app_commands.Choice[str] = None,
+    phone2: str = None,
+    carrier2: app_commands.Choice[str] = None,
+    phone3: str = None,
+    carrier3: app_commands.Choice[str] = None,
+    phone4: str = None,
+    carrier4: app_commands.Choice[str] = None,
+    phone5: str = None,
+    carrier5: app_commands.Choice[str] = None,
+):
+    slots = [
+        (phone, carrier),
+        (phone2, carrier2),
+        (phone3, carrier3),
+        (phone4, carrier4),
+        (phone5, carrier5),
+    ]
+    recipients = []
+    for slot_phone, slot_carrier in slots:
+        if slot_phone is None and slot_carrier is None:
+            continue
+        if slot_phone is None or slot_carrier is None:
+            await interaction.response.send_message(
+                "Each recipient needs both a phone number and a carrier — one of the pairs is missing one.",
+                ephemeral=True,
+            )
+            return
+        normalized_phone = sms_reminders.normalize_us_phone(slot_phone)
+        if not sms_reminders.is_valid_us_phone(normalized_phone):
+            await interaction.response.send_message(
+                f"'{slot_phone}' is not a valid 10-digit US phone number.", ephemeral=True
+            )
+            return
+        recipients.append((normalized_phone, slot_carrier.value))
+
+    try:
+        send_at_iso = sms_reminders.parse_send_at(send_at)
+    except ValueError as e:
+        await interaction.response.send_message(f"Invalid date/time: {e}", ephemeral=True)
+        return
+
+    recurrence_value = recurrence.value if recurrence else "none"
+    for slot_phone, slot_carrier_value in recipients:
+        storage.add_reminder(slot_phone, slot_carrier_value, message, send_at_iso, recurrence_value)
+    recurrence_note = f" (repeating {recurrence_value})" if recurrence_value != "none" else ""
+    await interaction.response.send_message(
+        f"Reminder scheduled for {send_at_iso} to {len(recipients)} recipient(s){recurrence_note}.", ephemeral=True
+    )
+
+# List all pending (not yet sent) SMS reminders
+@bot.tree.command(name="list-reminders", description="List all pending SMS reminders")
+async def list_reminders_command(interaction: discord.Interaction):
+    pending = storage.get_pending_reminders()
+    if not pending:
+        await interaction.response.send_message("No pending reminders.", ephemeral=True)
+        return
+    lines = []
+    for row in pending:
+        recurrence_note = f" [repeats {row['recurrence']}]" if row['recurrence'] != "none" else ""
+        lines.append(f"`#{row['id']}` {row['send_at']} → {row['phone']} ({row['carrier']}){recurrence_note}: {row['message']}")
+    await interaction.response.send_message("\n".join(lines)[:2000], ephemeral=True)
+
+# Cancel a pending SMS reminder by id (shown via /list-reminders)
+@bot.tree.command(name="cancel-reminder", description="Cancel a pending SMS reminder by id")
+@app_commands.describe(reminder_id="The reminder id shown in /list-reminders")
+async def cancel_reminder_command(interaction: discord.Interaction, reminder_id: int):
+    row = storage.get_reminder(reminder_id)
+    if row is None or row['sent']:
+        await interaction.response.send_message(f"No pending reminder with id #{reminder_id}.", ephemeral=True)
+        return
+    storage.delete_reminder(reminder_id)
+    await interaction.response.send_message(f"Cancelled reminder #{reminder_id}.", ephemeral=True)
+
 
 #########################################################################
 # The following commands are to be used with the '!' prefix, no slash popup
@@ -263,6 +482,11 @@ async def on_ready():
     if not morning_message.is_running():
         morning_message.start()
         print("Morning message task started!")
+
+    # Start the SMS reminder check task
+    if not check_sms_reminders.is_running():
+        check_sms_reminders.start()
+        print("SMS reminder check task started!")
 
 @bot.event
 async def on_command_error(ctx, error):

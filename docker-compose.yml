@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    image: ht-discord-bot
+    container_name: ht-discord-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
+    volumes:
+      - ./service-account.json:/app/service-account.json:ro
+      - ht-bot-data:/app/data
+
+volumes:
+  ht-bot-data:

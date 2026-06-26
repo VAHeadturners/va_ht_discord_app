@@ -1,3 +1,8 @@
-app/node_modules
 .env
 .vscode
+.claude/
+bot_data.db
+data/
+bot_command_logs.txt
+service-account.json
+.env.docker.tmp
