@@ -11,7 +11,7 @@ COPY storage.py .
 COPY calendar_service.py .
 COPY sms_reminders.py .
 # Uncomment if you will build with a .env
-COPY .env .
+# COPY .env .
 
 # Install dependencies
 RUN pip install --no-cache-dir -r requirements.txt
