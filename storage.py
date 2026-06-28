@@ -1,101 +1,109 @@
-import sqlite3
 import os
 from datetime import datetime
 
-DB_PATH = os.getenv('DB_PATH', 'bot_data.db')
+from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
+from google.oauth2 import service_account
+
+SERVICE_ACCOUNT_FILE = os.getenv('GOOGLE_SERVICE_ACCOUNT_FILE')
+PROJECT_ID = os.getenv('GOOGLE_CLOUD_PROJECT')
+SCOPES = ['https://www.googleapis.com/auth/datastore']
+
+COLLECTION = 'sms_reminders'
+COUNTER_COLLECTION = 'counters'
+COUNTER_DOC = 'sms_reminders'
+
+_client = None
 
 
-def get_connection():
-    """Open a new sqlite3 connection (caller responsible for closing)."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def get_client() -> firestore.Client:
+    """Lazily build and cache the Firestore client."""
+    global _client
+    if _client is None:
+        creds = service_account.Credentials.from_service_account_file(
+            SERVICE_ACCOUNT_FILE, scopes=SCOPES
+        )
+        _client = firestore.Client(project=PROJECT_ID or creds.project_id, credentials=creds)
+    return _client
 
 
 def init_db():
-    """Create tables if they don't exist. Call once at startup."""
-    conn = get_connection()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS sms_reminders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            phone TEXT NOT NULL,
-            carrier TEXT NOT NULL,
-            message TEXT NOT NULL,
-            send_at TEXT NOT NULL,
-            sent INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-    """)
-    existing_columns = {row[1] for row in conn.execute("PRAGMA table_info(sms_reminders)")}
-    if 'carrier' not in existing_columns:
-        conn.execute("ALTER TABLE sms_reminders ADD COLUMN carrier TEXT NOT NULL DEFAULT ''")
-    if 'recurrence' not in existing_columns:
-        conn.execute("ALTER TABLE sms_reminders ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'none'")
-    conn.commit()
-    conn.close()
+    """No-op: Firestore is schemaless. Kept so callers don't need to change."""
+    pass
+
+
+def _next_id() -> int:
+    """Atomically allocate the next integer reminder id (Firestore has no AUTOINCREMENT)."""
+    client = get_client()
+    counter_ref = client.collection(COUNTER_COLLECTION).document(COUNTER_DOC)
+
+    @firestore.transactional
+    def increment(transaction):
+        snapshot = counter_ref.get(transaction=transaction)
+        next_id = (snapshot.get('next_id') if snapshot.exists else 0) + 1
+        transaction.set(counter_ref, {'next_id': next_id})
+        return next_id
+
+    return increment(client.transaction())
 
 
 def add_reminder(phone: str, carrier: str, message: str, send_at_iso: str, recurrence: str = 'none') -> int:
     """Insert a reminder, return its new row id."""
-    conn = get_connection()
-    cursor = conn.execute(
-        "INSERT INTO sms_reminders (phone, carrier, message, send_at, recurrence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (phone, carrier, message, send_at_iso, recurrence, datetime.now().isoformat(timespec='seconds')),
-    )
-    conn.commit()
-    reminder_id = cursor.lastrowid
-    conn.close()
+    client = get_client()
+    reminder_id = _next_id()
+    client.collection(COLLECTION).document(str(reminder_id)).set({
+        'id': reminder_id,
+        'phone': phone,
+        'carrier': carrier,
+        'message': message,
+        'send_at': send_at_iso,
+        'sent': False,
+        'recurrence': recurrence,
+        'created_at': datetime.now().isoformat(timespec='seconds'),
+    })
     return reminder_id
 
 
 def get_due_reminders(now_iso: str):
     """Return unsent reminders where send_at <= now_iso."""
-    conn = get_connection()
-    rows = conn.execute(
-        "SELECT * FROM sms_reminders WHERE sent = 0 AND send_at <= ?",
-        (now_iso,),
-    ).fetchall()
-    conn.close()
-    return rows
+    client = get_client()
+    docs = (
+        client.collection(COLLECTION)
+        .where(filter=FieldFilter('sent', '==', False))
+        .where(filter=FieldFilter('send_at', '<=', now_iso))
+        .stream()
+    )
+    return [doc.to_dict() for doc in docs]
 
 
 def get_pending_reminders():
     """Return all unsent reminders, soonest first."""
-    conn = get_connection()
-    rows = conn.execute(
-        "SELECT * FROM sms_reminders WHERE sent = 0 ORDER BY send_at ASC"
-    ).fetchall()
-    conn.close()
-    return rows
+    client = get_client()
+    docs = (
+        client.collection(COLLECTION)
+        .where(filter=FieldFilter('sent', '==', False))
+        .order_by('send_at')
+        .stream()
+    )
+    return [doc.to_dict() for doc in docs]
 
 
 def get_reminder(reminder_id: int):
     """Return a single reminder by id, or None if it doesn't exist."""
-    conn = get_connection()
-    row = conn.execute("SELECT * FROM sms_reminders WHERE id = ?", (reminder_id,)).fetchone()
-    conn.close()
-    return row
+    doc = get_client().collection(COLLECTION).document(str(reminder_id)).get()
+    return doc.to_dict() if doc.exists else None
 
 
 def delete_reminder(reminder_id: int) -> None:
     """Permanently remove a reminder (used to cancel pending or stop recurring ones)."""
-    conn = get_connection()
-    conn.execute("DELETE FROM sms_reminders WHERE id = ?", (reminder_id,))
-    conn.commit()
-    conn.close()
+    get_client().collection(COLLECTION).document(str(reminder_id)).delete()
 
 
 def mark_reminder_sent(reminder_id: int) -> None:
-    """Set sent=1 for the given reminder id."""
-    conn = get_connection()
-    conn.execute("UPDATE sms_reminders SET sent = 1 WHERE id = ?", (reminder_id,))
-    conn.commit()
-    conn.close()
+    """Set sent=True for the given reminder id."""
+    get_client().collection(COLLECTION).document(str(reminder_id)).update({'sent': True})
 
 
 def reschedule_reminder(reminder_id: int, next_send_at_iso: str) -> None:
     """Push a recurring reminder's send_at forward to its next occurrence; stays unsent."""
-    conn = get_connection()
-    conn.execute("UPDATE sms_reminders SET send_at = ? WHERE id = ?", (next_send_at_iso, reminder_id))
-    conn.commit()
-    conn.close()
+    get_client().collection(COLLECTION).document(str(reminder_id)).update({'send_at': next_send_at_iso})

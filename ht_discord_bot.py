@@ -6,7 +6,7 @@ import requests
 import random
 import os
 from dotenv import load_dotenv
-from datetime import time, datetime, timedelta
+from datetime import datetime, timedelta
 import logging
 
 import storage
@@ -27,20 +27,6 @@ guild = discord.Object(id=GUILD_ID)
 
 # Configuration - Get from environment variables for security
 CHANNEL_ID = int(os.getenv('CHANNEL_ID'))  # Your Discord channel ID
-MORNING_TIME = time(hour=int(os.getenv('MORNING_HOUR')), minute=int(os.getenv('MORNING_MINUTE')))  # 8:00 AM daily
-
-# List of good morning messages (you can customize these)
-MORNING_MESSAGES = [
-    "Good morning everyone! ☀️ Hope you have a wonderful day ahead!",
-    "Rise and shine! 🌅 It's a beautiful morning to start fresh!",
-    "Morning, amazing people! ✨ Ready to make today awesome?",
-    "Good morning! 🌞 Remember, today is full of possibilities!",
-    "Wake up and be awesome! 💫 Good morning to everyone!",
-    "Good morning! 🌸 May your day be as bright as your smile!",
-    "Morning sunshine! 🌻 Hope your coffee is strong and your day is great!",
-    "Good morning! 🎉 Time to seize the day and make it count!"
-]
-
 
 
 # Setup logging to a file
@@ -58,48 +44,8 @@ def log_command(ctx, message_content):
                f'User: {user} (ID: {user.id}) Command: {message_content}')
     logging.info(log_msg)
 #########################################################################
-# Scheduled task to send morning messages
+# Scheduled task to send SMS reminders
 #########################################################################
-
-@tasks.loop(time=MORNING_TIME)
-async def morning_message():
-    """Scheduled task that runs daily at the specified time"""
-    channel = bot.get_channel(CHANNEL_ID)
-
-    if not channel:
-        print(f"Could not find channel with ID {CHANNEL_ID}")
-        return
-
-    # Select a random morning message
-    message = random.choice(MORNING_MESSAGES)
-
-    # Get a random joke from the API
-    joke = get_random_joke()
-
-    # Create an attractive embed message
-    embed = discord.Embed(
-        title='🌅 Good Morning!',
-        description=message,
-        color=0x5865F2  # Discord's blurple color
-    )
-
-    # Add joke if API call was successful
-    if joke:
-        embed.add_field(
-            name='😄 Here\'s a joke to start your day:',
-            value=joke,
-            inline=False
-        )
-
-    # Add a nice footer
-    embed.set_footer(text="Have a fantastic day! 🌟")
-
-    try:
-        await channel.send(embed=embed)
-        log_command(ctx, ctx.message.content)
-        print(f"Morning message sent to {channel.name}")
-    except Exception as e:
-        print(f"Error sending morning message: {e}")
 
 # Poll for due SMS reminders every minute and send them via the carrier's email-to-SMS gateway
 @tasks.loop(minutes=1)
@@ -191,14 +137,8 @@ async def joke_command(interaction: discord.Interaction):
 # Send info about the bot to the server
 @bot.tree.command(name="info", description="Get information about the bot")
 async def info_command(interaction: discord.Interaction):
-    embed = discord.Embed(title="Bot Info", description="I'm a friendly morning bot.", color=0x00ff00)
+    embed = discord.Embed(title="Bot Info", description="I'm a friendly Discord bot.", color=0x00ff00)
     await interaction.response.send_message(embed=embed)
-
-# Send a good morning message
-@bot.tree.command(name="morning", description="Get a good morning message")
-async def morning_command(interaction: discord.Interaction):
-    message = random.choice(MORNING_MESSAGES)
-    await interaction.response.send_message(message)
 
 # Random joke command from Official Joke API
 @bot.tree.command(name="joke", description="Random joke command")
@@ -423,31 +363,17 @@ async def joke(ctx):
     await ctx.send(f'😄 {joke}')
 
 @bot.command()
-async def morning(ctx):
-    """Manual command to send a good morning message"""
-    await ctx.message.delete()  # Deletes the command message
-    log_command(ctx, ctx.message.content)
-    message = random.choice(MORNING_MESSAGES)
-    await ctx.send(message)
-
-@bot.command()
 async def info(ctx):
     """Display bot information"""
     await ctx.message.delete()
     log_command(ctx, ctx.message.content)
     embed = discord.Embed(
-        title="🤖 Morning Bot Info",
-        description="I'm a friendly bot that sends good morning messages and jokes!",
+        title="🤖 Bot Info",
+        description="I'm a friendly bot that sends jokes and reminders!",
         color=0x00ff00
     )
-    embed.add_field(name="Commands", value="!joke - Get a random joke\n!morning - Get a good morning message", inline=False)
-    embed.add_field(name="Schedule", value=f"I send morning messages daily at {MORNING_TIME.strftime('%H:%M')}", inline=False)
+    embed.add_field(name="Commands", value="!joke - Get a random joke", inline=False)
     await ctx.send(embed=embed)
-
-@morning_message.before_loop
-async def before_morning_message():
-    """Ensure bot is ready before starting the scheduled task"""
-    await bot.wait_until_ready()
 
 ##################################################################
 # Error handling
@@ -477,11 +403,6 @@ async def on_ready():
     print(f"Synced {len(synced)} commands globally.")
     print(synced)
     print("Commands synced!")
-
-    # Start the morning message task
-    if not morning_message.is_running():
-        morning_message.start()
-        print("Morning message task started!")
 
     # Start the SMS reminder check task
     if not check_sms_reminders.is_running():

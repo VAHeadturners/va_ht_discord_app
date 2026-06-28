@@ -6,12 +6,14 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - TZ=${CALENDAR_TIMEZONE:-America/New_York}
     dns:
       - 8.8.8.8
       - 1.1.1.1
     volumes:
       - ./service-account.json:/app/service-account.json:ro
-      - ht-bot-data:/app/data
-
-volumes:
-  ht-bot-data:
+    logging:
+      driver: journald
+      options:
+        tag: "ht-discord-bot"

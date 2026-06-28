@@ -1,6 +1,10 @@
 # Use official Python image
 FROM python:3.11-slim
 
+# tzdata lets the TZ env var (set in docker-compose.yml / .env) actually take
+# effect; without it the container's local time stays UTC regardless of TZ.
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
+
 # Set work directory
 WORKDIR /app
 
@@ -15,10 +19,6 @@ COPY sms_reminders.py .
 
 # Install dependencies
 RUN pip install --no-cache-dir -r requirements.txt
-
-# Directory for the SQLite database; mount a volume here to persist data
-# across container restarts, e.g. `docker run -v ht-bot-data:/app/data ...`
-RUN mkdir -p /app/data
 
 # Google service-account credentials should be mounted at runtime, not baked
 # into the image, e.g. `-v ./service-account.json:/app/service-account.json:ro`
